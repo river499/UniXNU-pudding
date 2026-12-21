@@ -60,6 +60,11 @@ jobs:
       - name: Install iPhone17,2 iOS 27.0.1 (24A446) OS profile
         run: bash device/scripts/install-os-profile.sh "$PWD/UniXNU"
 
+      - name: Clone Mu-Silicium for bootimg helper scripts
+        run: |
+          git clone --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
+          test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
+
       - name: Download artifacts via API
         run: |
           set -euo pipefail
@@ -133,6 +138,7 @@ jobs:
           ./unixnu bootimg \
             -D "$GITHUB_WORKSPACE/device" \
             --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
             --fd "$RUNNER_TEMP/fd/SILICIUM_UEFI.fd" \
             --dtb "$RUNNER_TEMP/dl/pudding.dtb" \
             --ramdisk none \
