@@ -64,6 +64,9 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
           test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
+          curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/Configs/pudding.toml" \
+            -o Mu-Silicium/Resources/Configs/pudding.toml
+          test -f Mu-Silicium/Resources/Configs/pudding.toml
 
       - name: Download artifacts via API
         run: |
@@ -141,7 +144,6 @@ jobs:
             --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
             --fd "$RUNNER_TEMP/fd/SILICIUM_UEFI.fd" \
             --dtb "$RUNNER_TEMP/dl/pudding.dtb" \
-            --ramdisk none \
             -o "$RUNNER_TEMP/boot-ios27.img" 2>&1 | tee "$RUNNER_TEMP/bootimg.log"
           ls -lh "$RUNNER_TEMP/boot-ios27.img"
           sha256sum "$RUNNER_TEMP/boot-ios27.img"
