@@ -1,0 +1,156 @@
+name: package-ios27-bootimg
+
+# Final packaging: takes the upstream artifacts and produces a boot.img that
+# can be booted with `fastboot boot` (no partitions written).
+#
+# Inputs (workflow_dispatch):
+#   kernel_run  - run id in THIS repo producing pudding-ios27-stage0-*
+#   uefi_run    - run id in river499/pudding-uefi producing uefi-pudding
+#   seed_run    - run id in THIS repo producing pudding-ios27-seed-and-manifest-*
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run:
+        description: 'P1 kernel run id'
+        required: true
+        default: '50802987323'
+      uefi_run:
+        description: 'UEFI firmware run id (pudding-uefi)'
+        required: true
+        default: '50815443665'
+      seed_run:
+        description: 'userdata seed run id'
+        required: true
+        default: '50815939416'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_RUN: ${{ inputs.kernel_run }}
+      UEFI_RUN: ${{ inputs.uefi_run }}
+      SEED_RUN: ${{ inputs.seed_run }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+    steps:
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode_26.6.app/Contents/Developer ]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          ref: ios27
+
+      - name: Clone UniXNU at pinned revision
+        run: |
+          git clone --recursive https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU fetch --depth 1 origin 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          git -C UniXNU checkout 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          echo "UniXNU at $(git -C UniXNU rev-parse --short HEAD)"
+
+      - name: Install tools
+        run: |
+          brew install llvm lld cmake ninja dtc mtools unifdef ipsw
+          python3 -m pip install --user lzfse || true
+
+      - name: Download artifacts via API
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl"
+          dl() {
+            local repo="$1" run="$2" name="$3" out="$4"
+            echo "downloading $name from $repo run $run"
+            local url
+            url=$(gh api "repos/$repo/actions/runs/$run/artifacts" \
+                    --jq ".artifacts[] | select(.name|startswith(\"$name\")) | .archive_download_url" | head -1)
+            test -n "$url" || { echo "artifact $name not found"; exit 1; }
+            curl -sL -H "Authorization: token $GH_TOKEN" "$url" -o "$out"
+            file "$out"
+          }
+          dl "$OWNER/$REPO"        "$KERNEL_RUN" "pudding-ios27-stage0" "$RUNNER_TEMP/dl/kernel.zip"
+          dl "$OWNER/pudding-uefi" "$UEFI_RUN"   "uefi-pudding"         "$RUNNER_TEMP/dl/uefi.zip"
+          dl "$OWNER/$REPO"        "$SEED_RUN"   "pudding-ios27-seed-and-manifest" "$RUNNER_TEMP/dl/seed.zip"
+          for z in "$RUNNER_TEMP"/dl/*.zip; do
+            d="${z%.zip}"; mkdir -p "$d"; unzip -q -o "$z" -d "$d"
+          done
+          ls -lh "$RUNNER_TEMP/dl"
+
+      - name: Place kernel into build tree
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu defconfig pudding_ios27_defconfig -D "$GITHUB_WORKSPACE/device" \
+            --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850"
+          OUT=$(find out/pudding -type d -name kernel | head -1)
+          test -n "$OUT" || { echo "no kernel output dir"; exit 1; }
+          KM=$(find "$RUNNER_TEMP/dl/kernel" -name kernel.macho | head -1)
+          test -n "$KM" || { echo "no kernel.macho in artifact"; exit 1; }
+          cp "$KM" "$OUT/kernel.macho"
+          find "$RUNNER_TEMP/dl/kernel" -name 'kernel*.json' -exec cp {} "$OUT/" \;
+          ls -lh "$OUT"
+
+      - name: Place UEFI firmware
+        run: |
+          set -euo pipefail
+          FD=$(find "$RUNNER_TEMP/dl/uefi" -name 'SILICIUM_UEFI.fd' | head -1)
+          test -n "$FD" || { echo "no SILICIUM_UEFI.fd"; exit 1; }
+          test "$(stat -f%z "$FD")" -eq $((0x300000))
+          mkdir -p "$RUNNER_TEMP/fd"
+          cp "$FD" "$RUNNER_TEMP/fd/SILICIUM_UEFI.fd"
+          shasum -a 256 "$FD"
+
+      - name: Build payload
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          SEED=$(find "$RUNNER_TEMP/dl/seed" -name 'data-seed.dbr' | head -1)
+          TC=$(find "$RUNNER_TEMP/dl/kernel" -name '*.trustcache' | head -1)
+          test -n "$SEED" || { echo "no data-seed.dbr"; exit 1; }
+          test -n "$TC" || { echo "no trustcache"; exit 1; }
+          ./unixnu payload \
+            -D "$GITHUB_WORKSPACE/device" \
+            --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850" \
+            --data-ramdisk "$SEED" \
+            --trust-cache "$TC" \
+            --unique-chip-id "00000001" \
+            --skip-setup 2>&1 | tee "$RUNNER_TEMP/payload.log"
+
+      - name: Build boot.img
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          DTB="$GITHUB_WORKSPACE/device/device-dump/pudding-live.dtb"
+          for c in "$GITHUB_WORKSPACE/device/inputs/canoe.dtb" \
+                   "$GITHUB_WORKSPACE/device/dtb/canoe.dtb"; do
+            [ -f "$c" ] && DTB="$c" && break
+          done
+          ./unixnu bootimg \
+            -D "$GITHUB_WORKSPACE/device" \
+            --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850" \
+            --fd "$RUNNER_TEMP/fd/SILICIUM_UEFI.fd" \
+            --dtb "$DTB" \
+            --ramdisk none \
+            -o "$RUNNER_TEMP/boot-ios27.img" 2>&1 | tee "$RUNNER_TEMP/bootimg.log"
+          ls -lh "$RUNNER_TEMP/boot-ios27.img"
+          shasum -a 256 "$RUNNER_TEMP/boot-ios27.img"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-ios27-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/boot-ios27.img
+            ${{ runner.temp }}/bootimg.log
+            ${{ runner.temp }}/payload.log
+          if-no-files-found: error
+          retention-days: 7
