@@ -57,6 +57,9 @@ jobs:
           git -C UniXNU checkout 7b1237932be1c66c85b39ddb702e1473deb1cc3b
           echo "UniXNU at $(git -C UniXNU rev-parse --short HEAD)"
 
+      - name: Install iPhone17,2 iOS 27.0.1 (24A446) OS profile
+        run: bash device/scripts/install-os-profile.sh "$PWD/UniXNU"
+
       - name: Download artifacts via API
         run: |
           set -euo pipefail
