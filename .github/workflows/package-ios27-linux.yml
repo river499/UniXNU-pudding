@@ -93,8 +93,8 @@ jobs:
           cd UniXNU
           ./unixnu defconfig pudding_ios27_defconfig -D "$GITHUB_WORKSPACE/device" \
             --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850"
-          OUT=$(find out/pudding -type d -name kernel | head -1)
-          test -n "$OUT" || { echo "no kernel output dir"; find out -maxdepth 5; exit 1; }
+          OUT=out/pudding/ios-27.0.1-24A446/pudding_ios27/kernel
+          mkdir -p "$OUT"
           KM=$(find "$RUNNER_TEMP/dl/kernel" -name kernel.macho | head -1)
           test -n "$KM" || { echo "no kernel.macho in artifact"; exit 1; }
           cp "$KM" "$OUT/kernel.macho"
