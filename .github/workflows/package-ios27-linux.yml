@@ -64,28 +64,44 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
           test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
-          # Upstream BootShim.S emits FD_SIZE as the ARM64 image size, but
-          # UniXNU's bootimg requires FD_SIZE + (shim length). This is the
-          # known mu-silicium-bootshim-image-header.patch fix (see UniXNU
-          # device records for marble / enchilada).
+          # Upstream BootShim.S (Mu-Silicium) needs three fixes for SM8850 ABL:
+          #  1. image_size = FD_SIZE + shim length (unixnu compile_shim asserts it)
+          #  2. text_offset = the Kernel load window 0xC7800000 (lafa/opd2511)
+          #  3. cache maintenance: clean the copied FD to PoU, invalidate I-cache,
+          #     dsb/isb before branching to FD_BASE (ABL leaves caches on)
           python3 - <<'PY'
           from pathlib import Path
           p = Path('Mu-Silicium/BootShim/BootShim.S')
           s = p.read_text()
-          old = '_StackSize:\n  .quad FD_SIZE         /* Image Size */'
-          new = '_StackSize:\n  .quad FD_SIZE + (_Payload - _Head) /* shim + firmware volume */'
-          assert old in s, 'BootShim.S layout unexpected'
-          p.write_text(s.replace(old, new, 1))
-          print('patched BootShim.S image size')
-          # ARM64 text_offset = the load window the ABL places the image in.
-          # SM8850 ports (lafa / opd2511) use 0xC7800000 (the board Kernel window).
-          s = p.read_text()
-          old2 = '_StackBase:\n  .quad FD_BASE         /* Text Offset */'
-          new2 = '_StackBase:\n  .quad 0xC7800000       /* Text Offset = load base */'
-          assert old2 in s, 'BootShim _StackBase layout unexpected'
-          p.write_text(s.replace(old2, new2, 1))
-          print('patched BootShim text_offset -> 0xC7800000')
-          # unixnu's compile_shim asserts text_offset == FD_BASE; accept the load base instead.
+          reps = [
+            ('_StackBase:\n  .quad FD_BASE         /* Text Offset */',
+             '_StackBase:\n  .quad 0xC7800000       /* Text Offset: ABL Kernel load base */'),
+            ('_StackSize:\n  .quad FD_SIZE         /* Image Size */',
+             '_StackSize:\n  .quad FD_SIZE + (_Payload - _Head) /* shim + firmware volume */'),
+            ('_Entry:\n  br    x5\n',
+             '_Entry:\n'
+             '  dsb   sy\n'
+             '  mov   x4, x5\n'
+             '  ldr   x6, =FD_SIZE\n'
+             '  add   x6, x6, x4\n'
+             '_CleanLoop:\n'
+             '  dc    cvau, x4\n'
+             '  add   x4, x4, #64\n'
+             '  cmp   x4, x6\n'
+             '  b.lo  _CleanLoop\n'
+             '  dsb   ish\n'
+             '  ic    iallu\n'
+             '  dsb   sy\n'
+             '  isb\n'
+             '  br    x5\n'),
+            ('\n_Payload:', '\n.ltorg\n\n_Payload:'),
+          ]
+          for old, new in reps:
+              assert old in s, 'BootShim.S layout unexpected: %r' % old[:40]
+              s = s.replace(old, new, 1)
+          p.write_text(s)
+          print('patched BootShim.S: image size, text_offset 0xC7800000, cache clean')
+          # unixnu compile_shim asserts text_offset == FD_BASE; accept the load base instead.
           q = Path('UniXNU/scripts/unixnu/bootimg.py')
           t = q.read_text()
           old_chk = "struct.unpack_from('<QQ', shim, 8) != (base, len(shim) + size)"
