@@ -82,6 +82,16 @@ jobs:
             -o Mu-Silicium/Resources/Configs/pudding.toml
           test -f Mu-Silicium/Resources/Configs/pudding.toml
 
+      - name: Build EDK2 TianoCompress (needed by uefi-chunks payload)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tianocore/edk2.git edk2
+          make -C edk2/BaseTools/Source/C -j"$(nproc)"
+          TC=$(find edk2/BaseTools -name TianoCompress -type f | head -1)
+          test -n "$TC"
+          echo "TianoCompress: $TC"
+          echo "$(dirname "$TC")" >> "$GITHUB_PATH"
+
       - name: Download artifacts via API
         run: |
           set -euo pipefail
