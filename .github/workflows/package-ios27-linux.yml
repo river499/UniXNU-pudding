@@ -77,6 +77,21 @@ jobs:
           assert old in s, 'BootShim.S layout unexpected'
           p.write_text(s.replace(old, new, 1))
           print('patched BootShim.S image size')
+          # ARM64 text_offset = the load window the ABL places the image in.
+          # SM8850 ports (lafa / opd2511) use 0xC7800000 (the board Kernel window).
+          old2 = '_StackBase:\n  .quad FD_BASE         /* Text Offset */'
+          new2 = '_StackBase:\n  .quad 0xC7800000       /* Text Offset = load base */'
+          assert old2 in s, 'BootShim _StackBase layout unexpected'
+          p.write_text(s.replace(old2, new2, 1))
+          print('patched BootShim text_offset -> 0xC7800000')
+          # unixnu's compile_shim asserts text_offset == FD_BASE; accept the load base instead.
+          q = Path('UniXNU/scripts/unixnu/bootimg.py')
+          t = q.read_text()
+          old_chk = "struct.unpack_from('<QQ', shim, 8) != (base, len(shim) + size)"
+          new_chk = "struct.unpack_from('<QQ', shim, 8)[1] != len(shim) + size"
+          assert old_chk in t, 'compile_shim header check not found'
+          q.write_text(t.replace(old_chk, new_chk, 1))
+          print('relaxed compile_shim text_offset check')
           PY
           curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/Configs/pudding.toml?t=$(date +%s)" \
             -o Mu-Silicium/Resources/Configs/pudding.toml
