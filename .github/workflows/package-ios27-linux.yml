@@ -79,6 +79,7 @@ jobs:
           print('patched BootShim.S image size')
           # ARM64 text_offset = the load window the ABL places the image in.
           # SM8850 ports (lafa / opd2511) use 0xC7800000 (the board Kernel window).
+          s = p.read_text()
           old2 = '_StackBase:\n  .quad FD_BASE         /* Text Offset */'
           new2 = '_StackBase:\n  .quad 0xC7800000       /* Text Offset = load base */'
           assert old2 in s, 'BootShim _StackBase layout unexpected'
