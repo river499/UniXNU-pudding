@@ -88,10 +88,10 @@ jobs:
           git clone --depth 1 https://github.com/tianocore/edk2.git edk2
           make -C edk2/BaseTools/Source/C Common -j"$(nproc)"
           make -C edk2/BaseTools/Source/C TianoCompress -j"$(nproc)"
-          TC=$(find edk2/BaseTools -name TianoCompress -type f | head -1)
-          test -n "$TC"
+          TC="$PWD/edk2/BaseTools/Source/C/bin/TianoCompress"
+          test -x "$TC"
           echo "TianoCompress: $TC"
-          echo "$(dirname "$TC")" >> "$GITHUB_PATH"
+          echo "$PWD/edk2/BaseTools/Source/C/bin" >> "$GITHUB_PATH"
 
       - name: Download artifacts via API
         run: |
