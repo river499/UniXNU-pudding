@@ -78,7 +78,7 @@ jobs:
           p.write_text(s.replace(old, new, 1))
           print('patched BootShim.S image size')
           PY
-          curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/Configs/pudding.toml" \
+          curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/Configs/pudding.toml?t=$(date +%s)" \
             -o Mu-Silicium/Resources/Configs/pudding.toml
           test -f Mu-Silicium/Resources/Configs/pudding.toml
 
