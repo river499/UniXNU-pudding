@@ -1,0 +1,227 @@
+name: package-ios27-bootimg-linux-probe
+
+# Linux variant of the boot.img packaging workflow.
+# macOS runners are frequently unavailable; payload + bootimg only need:
+#   mtools, dtc, clang/llvm-objcopy/llvm-nm, python3  -- all on ubuntu-24.04
+# The only macOS-only feature is --skip-setup (hdiutil), which we omit here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run:
+        description: 'P1 kernel run id'
+        required: true
+        default: '50802987323'
+      uefi_run:
+        description: 'UEFI firmware run id (pudding-uefi)'
+        required: true
+        default: '50815443665'
+      seed_run:
+        description: 'userdata seed run id'
+        required: true
+        default: '50815939416'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_RUN: ${{ inputs.kernel_run }}
+      UEFI_RUN: ${{ inputs.uefi_run }}
+      SEED_RUN: ${{ inputs.seed_run }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ github.event.repository.name }}
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git build-essential clang lld llvm mtools device-tree-compiler \
+            python3 python3-pip uuid-dev nasm acpica-tools curl unzip file
+          python3 -m pip install --user lzfse pylibfdt
+
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          ref: ios27
+
+      - name: Clone UniXNU at pinned revision
+        run: |
+          git clone --recursive https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU fetch --depth 1 origin 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          git -C UniXNU checkout 7b1237932be1c66c85b39ddb702e1473deb1cc3b
+          echo "UniXNU at $(git -C UniXNU rev-parse --short HEAD)"
+
+      - name: Install iPhone17,2 iOS 27.0.1 (24A446) OS profile
+        run: bash device/scripts/install-os-profile.sh "$PWD/UniXNU"
+
+      - name: Clone Mu-Silicium for bootimg helper scripts
+        run: |
+          git clone --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
+          test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
+          # Upstream BootShim.S (Mu-Silicium) needs three fixes for SM8850 ABL:
+          #  1. image_size = FD_SIZE + shim length (unixnu compile_shim asserts it)
+          #  2. text_offset = the Kernel load window 0xC7800000 (lafa/opd2511)
+          #  3. cache maintenance: clean the copied FD to PoU, invalidate I-cache,
+          #     dsb/isb before branching to FD_BASE (ABL leaves caches on)
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('Mu-Silicium/BootShim/BootShim.S')
+          s = p.read_text()
+          reps = [
+            ('_StackBase:\n  .quad FD_BASE         /* Text Offset */',
+             '_StackBase:\n  .quad 0xC7800000       /* Text Offset: ABL Kernel load base */'),
+            ('_StackSize:\n  .quad FD_SIZE         /* Image Size */',
+             '_StackSize:\n  .quad FD_SIZE + (_Payload - _Head) /* shim + firmware volume */'),
+            ('_Entry:\n  br    x5\n',
+             '_Entry:\n'
+             '  dsb   sy\n'
+             '  mov   x4, x5\n'
+             '  ldr   x6, =FD_SIZE\n'
+             '  add   x6, x6, x4\n'
+             '_CleanLoop:\n'
+             '  dc    cvau, x4\n'
+             '  add   x4, x4, #64\n'
+             '  cmp   x4, x6\n'
+             '  b.lo  _CleanLoop\n'
+             '  dsb   ish\n'
+             '  ic    iallu\n'
+             '  dsb   sy\n'
+             '  isb\n'
+             '  ldr   x7, =0xFC800000\n'
+             '  movz  x8, #0xFFFF\n'
+             '  movk  x8, #0xFFFF, lsl #16\n'
+             '  movk  x8, #0xFFFF, lsl #32\n'
+             '  movk  x8, #0xFFFF, lsl #48\n'
+             '  add   x9, x7, #0x100000\n'
+             '_SplashLoop:\n'
+             '  str   x8, [x7], #8\n'
+             '  cmp   x7, x9\n'
+             '  b.lo  _SplashLoop\n'
+             '  b     _Dead\n'),
+            ('\n_Payload:', '\n.ltorg\n\n_Payload:'),
+          ]
+          for old, new in reps:
+              assert old in s, 'BootShim.S layout unexpected: %r' % old[:40]
+              s = s.replace(old, new, 1)
+          p.write_text(s)
+          print('PROBE BootShim: splash white + hang (never jumps to FD)')
+          # unixnu compile_shim asserts text_offset == FD_BASE; accept the load base instead.
+          q = Path('UniXNU/scripts/unixnu/bootimg.py')
+          t = q.read_text()
+          old_chk = "struct.unpack_from('<QQ', shim, 8) != (base, len(shim) + size)"
+          new_chk = "struct.unpack_from('<QQ', shim, 8)[1] != len(shim) + size"
+          assert old_chk in t, 'compile_shim header check not found'
+          q.write_text(t.replace(old_chk, new_chk, 1))
+          print('relaxed compile_shim text_offset check')
+          PY
+          curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/Configs/pudding.toml?t=$(date +%s)" \
+            -o Mu-Silicium/Resources/Configs/pudding.toml
+          test -f Mu-Silicium/Resources/Configs/pudding.toml
+
+      - name: Build EDK2 TianoCompress (needed by uefi-chunks payload)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tianocore/edk2.git edk2
+          make -C edk2/BaseTools/Source/C Common -j"$(nproc)"
+          make -C edk2/BaseTools/Source/C TianoCompress -j"$(nproc)"
+          TC="$PWD/edk2/BaseTools/Source/C/bin/TianoCompress"
+          test -x "$TC"
+          echo "TianoCompress: $TC"
+          echo "$PWD/edk2/BaseTools/Source/C/bin" >> "$GITHUB_PATH"
+
+      - name: Download artifacts via API
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl"
+          dl() {
+            local repo="$1" run="$2" name="$3" out="$4"
+            echo "downloading $name from $repo run $run"
+            local url
+            url=$(curl -sL -H "Authorization: token $GH_TOKEN" \
+                    "https://api.github.com/repos/$repo/actions/runs/$run/artifacts" \
+                    | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["archive_download_url"] for a in d["artifacts"] if a["name"].startswith(sys.argv[1])))' "$name")
+            test -n "$url" || { echo "artifact $name not found"; exit 1; }
+            curl -sL -H "Authorization: token $GH_TOKEN" "$url" -o "$out"
+            file "$out"
+          }
+          dl "$OWNER/$REPO"        "$KERNEL_RUN" "pudding-ios27-stage0" "$RUNNER_TEMP/dl/kernel.zip"
+          dl "$OWNER/pudding-uefi" "$UEFI_RUN"   "uefi-pudding"         "$RUNNER_TEMP/dl/uefi.zip"
+          dl "$OWNER/$REPO"        "$SEED_RUN"   "pudding-ios27-seed-and-manifest" "$RUNNER_TEMP/dl/seed.zip"
+          for z in "$RUNNER_TEMP"/dl/*.zip; do
+            d="${z%.zip}"; mkdir -p "$d"; unzip -q -o "$z" -d "$d"
+          done
+          # stock Canoe DTB from pudding-uefi repo (standard FDT, verified 576011 bytes)
+          curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/DTBs/pudding.dtb" \
+            -o "$RUNNER_TEMP/dl/pudding.dtb"
+          file "$RUNNER_TEMP/dl/pudding.dtb"
+          ls -lh "$RUNNER_TEMP/dl"
+
+      - name: Place kernel into build tree
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu defconfig pudding_ios27_defconfig -D "$GITHUB_WORKSPACE/device" \
+            --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850"
+          OUT=out/pudding/ios-27.0.1-24A446/pudding_ios27/kernel
+          mkdir -p "$OUT"
+          KM=$(find "$RUNNER_TEMP/dl/kernel" -name kernel.macho | head -1)
+          test -n "$KM" || { echo "no kernel.macho in artifact"; exit 1; }
+          cp "$KM" "$OUT/kernel.macho"
+          find "$RUNNER_TEMP/dl/kernel" -name 'kernel*.json' -exec cp {} "$OUT/" \;
+          ls -lh "$OUT"
+
+      - name: Place UEFI firmware
+        run: |
+          set -euo pipefail
+          FD=$(find "$RUNNER_TEMP/dl/uefi" -name 'SILICIUM_UEFI.fd' | head -1)
+          test -n "$FD" || { echo "no SILICIUM_UEFI.fd"; exit 1; }
+          test "$(stat -c %s "$FD")" -eq $((0x300000))
+          mkdir -p "$RUNNER_TEMP/fd"
+          cp "$FD" "$RUNNER_TEMP/fd/SILICIUM_UEFI.fd"
+          sha256sum "$FD"
+
+      - name: Build payload
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          SEED=$(find "$RUNNER_TEMP/dl/seed" -name 'data-seed.dbr' | head -1)
+          TC=$(find "$RUNNER_TEMP/dl/kernel" -name '*.trustcache' | head -1)
+          test -n "$SEED" || { echo "no data-seed.dbr"; exit 1; }
+          test -n "$TC" || { echo "no trustcache"; exit 1; }
+          ./unixnu payload \
+            -D "$GITHUB_WORKSPACE/device" \
+            --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850" \
+            --data-ramdisk "$SEED" \
+            --trust-cache "$TC" \
+            --unique-chip-id "00000001" 2>&1 | tee "$RUNNER_TEMP/payload.log"
+
+      - name: Build boot.img
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu bootimg \
+            -D "$GITHUB_WORKSPACE/device" \
+            --local-module "soc:sm8850=$GITHUB_WORKSPACE/device/soc/sm8850" \
+            --uefi "$GITHUB_WORKSPACE/Mu-Silicium" \
+            --fd "$RUNNER_TEMP/fd/SILICIUM_UEFI.fd" \
+            --dtb "$RUNNER_TEMP/dl/pudding.dtb" \
+            --ramdisk none \
+            -o "$RUNNER_TEMP/boot-ios27.img" 2>&1 | tee "$RUNNER_TEMP/bootimg.log"
+          ls -lh "$RUNNER_TEMP/boot-ios27.img"
+          sha256sum "$RUNNER_TEMP/boot-ios27.img"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-ios27-linux-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/boot-ios27.img
+            ${{ runner.temp }}/bootimg.log
+            ${{ runner.temp }}/payload.log
+          if-no-files-found: error
+          retention-days: 7
