@@ -64,6 +64,20 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
           test -f Mu-Silicium/Resources/Scripts/mkbootimg.py
+          # Upstream BootShim.S emits FD_SIZE as the ARM64 image size, but
+          # UniXNU's bootimg requires FD_SIZE + (shim length). This is the
+          # known mu-silicium-bootshim-image-header.patch fix (see UniXNU
+          # device records for marble / enchilada).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('Mu-Silicium/BootShim/BootShim.S')
+          s = p.read_text()
+          old = '_StackSize:\n  .quad FD_SIZE         /* Image Size */'
+          new = '_StackSize:\n  .quad FD_SIZE + (_Payload - _Head) /* shim + firmware volume */'
+          assert old in s, 'BootShim.S layout unexpected'
+          p.write_text(s.replace(old, new, 1))
+          print('patched BootShim.S image size')
+          PY
           curl -sL "https://raw.githubusercontent.com/$OWNER/pudding-uefi/main/Resources/Configs/pudding.toml" \
             -o Mu-Silicium/Resources/Configs/pudding.toml
           test -f Mu-Silicium/Resources/Configs/pudding.toml
